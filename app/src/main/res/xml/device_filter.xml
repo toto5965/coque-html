@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cartes pour lesquelles Android propose d'ouvrir l'appli au branchement (identifiants en décimal).
+     Ajoute une ligne <usb-device vendor-id="..."/> pour un autre fabricant. -->
+<resources>
+    <usb-device vendor-id="12346" />  <!-- Espressif 0x303A : USB natif ESP32-S2 / S3 / C3 -->
+    <usb-device vendor-id="4292" />   <!-- Silicon Labs 0x10C4 : CP210x -->
+    <usb-device vendor-id="6790" />   <!-- WCH 0x1A86 : CH340 / CH9102 -->
+    <usb-device vendor-id="1027" />   <!-- FTDI 0x0403 -->
+    <usb-device vendor-id="9114" />   <!-- Adafruit 0x239A -->
+</resources>

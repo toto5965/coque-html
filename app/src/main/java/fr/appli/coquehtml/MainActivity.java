@@ -60,6 +60,9 @@ import java.util.regex.Pattern;
  * Coque « Appli HTML » : ouvre les pages HTML du dossier AppsHTML de la tablette.
  * Le dossier est servi à la page sous une adresse https virtuelle : la page est donc en contexte
  * sécurisé (caméra en direct autorisée) et peut charger ses fichiers voisins (dossier lib/ par exemple).
+ *
+ * Mode 100 % hors ligne : pas de permission INTERNET, réseau bloqué dans la WebView, liens externes refusés.
+ * USB-série : voir SerialBridge (émulation de navigator.serial pour les cartes branchées sur la tablette).
  */
 public class MainActivity extends Activity {
 
@@ -73,6 +76,7 @@ public class MainActivity extends Activity {
     private WebView web;
     private File root, saveDir;
     private PermissionRequest pendingPerm;
+    private SerialBridge serial;
     private ValueCallback<Uri[]> fileCb;
     private boolean loaded = false, asking = false;
     private String hookJs = "";
@@ -95,6 +99,7 @@ public class MainActivity extends Activity {
         saveDir = new File(root, SAVE_NAME);
         hookJs = readAsset("hook.js");
         web = new WebView(this);
+        serial = new SerialBridge(this, web);
         setContentView(web);
         setupWebView();
         immersive();
@@ -128,6 +133,7 @@ public class MainActivity extends Activity {
             try { o.close(); } catch (Exception e) { /* ignore */ }
         }
         for (String id : new ArrayList<>(pdfs.keySet())) closePdf(id);
+        if (serial != null) serial.destroy();
         if (web != null) web.destroy();
         super.onDestroy();
     }
@@ -246,15 +252,24 @@ public class MainActivity extends Activity {
         s.setSupportZoom(false);
         s.setBuiltInZoomControls(false);
         s.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        WebView.setWebContentsDebuggingEnabled(true);
+        s.setBlockNetworkLoads(true);                      // hors ligne : aucune requête réseau depuis la WebView
+        WebView.setWebContentsDebuggingEnabled(false);     // passer à true uniquement pour déboguer par USB (chrome://inspect)
         web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+        web.addJavascriptInterface(serial, "AndroidSerial");
 
         web.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView v, String url, Bitmap favicon) {
+                if (serial != null) serial.closeAll();     // nouvelle page : les ports USB sont libérés
+            }
+
+            @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
-                if (!HOST.equals(u.getHost())) return null;
-                return serve(u);
+                if (HOST.equals(u.getHost())) return serve(u);
+                String sc = u.getScheme();
+                if ("http".equals(sc) || "https".equals(sc) || "ws".equals(sc) || "wss".equals(sc)) return blocked();
+                return null;
             }
 
             @Override
@@ -264,7 +279,7 @@ public class MainActivity extends Activity {
                 if (HOST.equals(u.getHost())) return false;
                 String sc = u.getScheme();
                 if ("http".equals(sc) || "https".equals(sc) || "mailto".equals(sc)) {
-                    try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception e) { /* ignore */ }
+                    toast("Lien externe bloqué (mode hors ligne)");
                     return true;
                 }
                 return false;
@@ -387,6 +402,12 @@ public class MainActivity extends Activity {
     private WebResourceResponse notFound() {
         return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", headers(),
                 new ByteArrayInputStream("Fichier introuvable".getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** Réponse aux requêtes vers l'extérieur : refusées sans rien envoyer hors de la tablette. */
+    private WebResourceResponse blocked() {
+        return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", headers(),
+                new ByteArrayInputStream(new byte[0]));
     }
 
     private static String mimeOf(String lowerName) {
