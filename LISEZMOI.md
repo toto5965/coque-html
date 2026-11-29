@@ -12,6 +12,11 @@
 - Manifeste : `usb.host` + filtre `USB_DEVICE_ATTACHED` (`res/xml/device_filter.xml`).
 - `gradle.properties` : `android.useAndroidX=true` (nécessaire à la bibliothèque).
 
+**Flux rapide (v2.1)**
+- Le pont USB envoie à la page un paquet à la fois et attend son accusé de réception ; si la page est lente, les données
+  patientent côté Java (1 Mo maximum, les plus anciennes sont écartées au-delà) au lieu de saturer la WebView.
+- La page adapte sa cadence d'affichage au temps de calcul (acquisition continue et terminal).
+
 ## Compilation
 Ouvrir le dossier dans Android Studio (ou `gradle assembleRelease`). La bibliothèque USB-série est téléchargée
 depuis JitPack **à la compilation uniquement** (PC avec Internet). L'APK obtenu n'a aucun accès réseau.

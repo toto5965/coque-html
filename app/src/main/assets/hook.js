@@ -102,6 +102,7 @@
   var pending = {};        // réponses attendues du côté Java
   var seq = 0;
   var serial = new EventTarget();
+  var stats = window.__serStats = { rx: 0, dropped: 0 };   // consultables par la page (octets reçus / écartés par le pont)
 
   function dom(name, msg) { return new DOMException(msg, name); }
   function b64ToU8(s) {
@@ -227,9 +228,14 @@
   window.__ser = {
     picked: function (req, info) { var f = pending[req]; delete pending[req]; if (f) f(info); },
     opened: function (req, msg) { var f = pending[req]; delete pending[req]; if (f) f(msg); },
-    rx: function (id, b64) {
+    rx: function (id, b64, dropped) {
       var p = ports[id];
-      if (p && p._ctrl) { try { p._ctrl.enqueue(b64ToU8(b64)); } catch (e) {} }
+      if (dropped > stats.dropped) stats.dropped = dropped;
+      if (p && p._ctrl) {
+        try { var u = b64ToU8(b64); stats.rx += u.length; p._ctrl.enqueue(u); } catch (e) {}
+      }
+      // accusé de réception : le pont n'envoie la suite qu'après (contrôle de flux). Le délai 0 laisse d'abord la page traiter ce qu'elle vient de recevoir.
+      setTimeout(function () { try { AS.ack(id); } catch (e) {} }, 0);
     },
     lost: function (id, msg) { var p = ports[id]; if (p) p._lost(msg); },
     attached: function (info) { var p = getPort(info); fire('connect', p); },
