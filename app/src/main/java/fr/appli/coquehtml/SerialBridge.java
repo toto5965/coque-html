@@ -14,6 +14,7 @@ import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.JavascriptInterface;
@@ -29,8 +30,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -49,17 +50,25 @@ public class SerialBridge {
 
     private static final String TAG = "CoqueSerial";
     private static final String ACTION_PERM = "fr.appli.coquehtml.USB_PERMISSION";
-    private static final int CHUNK = 48 * 1024;   // taille max d'un envoi vers la page (octets bruts)
-    private static final int FLUSH_MS = 12;       // les octets reçus sont regroupés avant envoi à la page
+    private static final int CHUNK = 32 * 1024;          // taille max d'un envoi vers la page (octets bruts)
+    private static final int FLUSH_MS = 12;              // les octets reçus sont regroupés avant envoi à la page
+    private static final int MAX_BACKLOG = 64 << 20;     // 64 Mio en attente au plus (un transfert « one shot » entier doit tenir) : au-delà, les plus anciens sont écartés
+    private static final int READ_BUF = 16 * 1024;       // tampon de lecture USB (le défaut = un paquet de 64 octets)
+    private static final long ACK_TIMEOUT_MS = 3000;     // page muette : on reprend l'envoi malgré tout
 
     private interface PermCb { void done(boolean ok); }
 
-    /** Un port ouvert. */
+    /** Un port ouvert. Les champs marqués (c) sont protégés par synchronized (conn). */
     private static class Conn {
         UsbSerialPort port;
         SerialInputOutputManager io;
-        final ByteArrayOutputStream rx = new ByteArrayOutputStream();
-        boolean flushPending;               // protégé par synchronized (rx)
+        byte[] buf = new byte[65536];       // (c) octets reçus, pas encore remis à la page : buf[head, end[
+        int head;                           // (c)
+        int end;                            // (c)
+        boolean flushPending;               // (c) un envoi est programmé
+        boolean inflight;                   // (c) un envoi attend l'accusé de réception de la page
+        long sentAt;                        // (c)
+        long dropped;                       // (c) octets écartés faute de place
         volatile boolean closed;
     }
 
@@ -116,7 +125,7 @@ public class SerialBridge {
                 if (driverFor(d) != null) evalNow("window.__ser&&window.__ser.attached(" + infoJson(d) + ")");
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(a)) {
                 Conn c = conns.get(id);
-                if (c != null) { flush(id, c); closeConn(id); }
+                if (c != null) { flush(id, c, true); closeConn(id); }
                 evalNow("window.__ser&&window.__ser.detached(" + id + ")");
             }
         }
@@ -283,6 +292,7 @@ public class SerialBridge {
             @Override public void onNewData(byte[] data) { push(id, c, data); }
             @Override public void onRunError(Exception e) { fail(id, c, e); }
         });
+        try { c.io.setReadBufferSize(READ_BUF); } catch (Throwable t) { /* version de la bibliothèque sans cette option */ }
         conns.put(id, c);
         js("window.__ser&&window.__ser.opened(" + req + ",\"\")");   // posté avant le premier envoi de données
         c.io.start();
@@ -324,37 +334,78 @@ public class SerialBridge {
 
     // ------------------------------------------------------------------ lecture
 
-    /** Thread de lecture : on accumule, puis un envoi groupé toutes les FLUSH_MS ms. */
+    /**
+     * Thread de lecture USB : on accumule. L'envoi à la page est regroupé (FLUSH_MS) et à débit contrôlé :
+     * un seul envoi à la fois, le suivant part quand la page a accusé réception (ack). Si la page est lente,
+     * les données attendent ici (et non dans la file de la WebView, ce qui la bloquerait).
+     */
     private void push(final int id, final Conn c, byte[] data) {
-        synchronized (c.rx) {
-            c.rx.write(data, 0, data.length);
-            if (!c.flushPending) {
-                c.flushPending = true;
-                ui.postDelayed(() -> flush(id, c), FLUSH_MS);
+        boolean schedule = false;
+        synchronized (c) {
+            int pending = c.end - c.head;
+            if (pending + data.length > MAX_BACKLOG) {   // la page ne suit vraiment pas : on garde le plus récent
+                int drop = Math.min(pending, pending + data.length - MAX_BACKLOG);
+                c.head += drop;
+                c.dropped += drop;
             }
+            if (c.end + data.length > c.buf.length) {
+                if (c.head >= c.buf.length / 2) {          // beaucoup de place libérée en tête : on tasse (rare, amorti)
+                    System.arraycopy(c.buf, c.head, c.buf, 0, c.end - c.head);
+                    c.end -= c.head;
+                    c.head = 0;
+                }
+                if (c.end + data.length > c.buf.length)
+                    c.buf = Arrays.copyOf(c.buf, Math.max(c.buf.length * 2, c.end + data.length));
+            }
+            System.arraycopy(data, 0, c.buf, c.end, data.length);
+            c.end += data.length;
+            if (c.inflight && SystemClock.uptimeMillis() - c.sentAt > ACK_TIMEOUT_MS) c.inflight = false;
+            if (!c.flushPending && !c.inflight) { c.flushPending = true; schedule = true; }
+        }
+        if (schedule) ui.postDelayed(() -> flush(id, c, false), FLUSH_MS);
+    }
+
+    /** Thread principal. all = true : tout vider sans attendre d'accusé (avant fermeture du port). */
+    private void flush(int id, Conn c, boolean all) {
+        for (;;) {
+            byte[] out;
+            long dropped;
+            synchronized (c) {
+                c.flushPending = false;
+                if (c.closed && !all) return;
+                int pending = c.end - c.head;
+                if (pending == 0 || (c.inflight && !all)) return;
+                int n = Math.min(pending, CHUNK);
+                out = Arrays.copyOfRange(c.buf, c.head, c.head + n);   // pas de recopie du reste de la file
+                c.head += n;
+                if (c.head == c.end) { c.head = 0; c.end = 0; }
+                c.inflight = true;
+                c.sentAt = SystemClock.uptimeMillis();
+                dropped = c.dropped;
+            }
+            evalNow("window.__ser&&window.__ser.rx(" + id + ",\"" + Base64.encodeToString(out, Base64.NO_WRAP) + "\"," + dropped + ")");
+            if (!all) return;
         }
     }
 
-    /** Thread principal. */
-    private void flush(int id, Conn c) {
-        byte[] b;
-        synchronized (c.rx) {
-            b = c.rx.toByteArray();
-            c.rx.reset();
-            c.flushPending = false;
+    /** Accusé de réception de la page : on peut envoyer la suite (regroupée si elle s'est accumulée). */
+    @JavascriptInterface
+    public void ack(final int id) {
+        final Conn c = conns.get(id);
+        if (c == null) return;
+        boolean schedule = false;
+        synchronized (c) {
+            c.inflight = false;
+            if (c.end > c.head && !c.flushPending && !c.closed) { c.flushPending = true; schedule = true; }
         }
-        if (b.length == 0 || c.closed) return;
-        for (int p = 0; p < b.length; p += CHUNK) {
-            int n = Math.min(CHUNK, b.length - p);
-            evalNow("window.__ser&&window.__ser.rx(" + id + ",\"" + Base64.encodeToString(b, p, n, Base64.NO_WRAP) + "\")");
-        }
+        if (schedule) ui.post(() -> flush(id, c, false));
     }
 
     /** Erreur de lecture (carte débranchée, par exemple). */
     private void fail(final int id, final Conn c, final Exception e) {
         ui.post(() -> {
             if (c.closed) return;
-            flush(id, c);
+            flush(id, c, true);
             closeConn(id);
             evalNow("window.__ser&&window.__ser.lost(" + id + "," + JSONObject.quote(String.valueOf(e.getMessage())) + ")");
         });
